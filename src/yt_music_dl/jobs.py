@@ -1,15 +1,23 @@
-"""Persistent FIFO queue for one download worker."""
+"""Persistent verification and download queues with one worker per stage."""
 
 from contextlib import contextmanager
+from dataclasses import asdict
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sqlite3
 import time
 from uuid import uuid4
 
+from .metadata import Metadata
+
 
 RETENTION_SECONDS = 30 * 24 * 60 * 60
+RECENT_FAILURE_SECONDS = 24 * 60 * 60
+RECENT_FAILURE_LIMIT = 20
 MAX_PENDING = 100
+RETRY_DELAYS = (15, 60)
+PUBLIC_FIELDS = 'id, video_id, status, stage, created_at, finished_at, path, error, error_code, metadata, retry_at'
 
 
 class QueueFull(Exception):
@@ -18,6 +26,19 @@ class QueueFull(Exception):
 
 class KeyConflict(Exception):
     pass
+
+
+def _public(job: sqlite3.Row) -> dict:
+    result = {key: job[key] for key in job.keys() if job[key] is not None and key != 'metadata'}
+    if result['status'] in ('succeeded', 'failed'):
+        result.pop('stage', None)
+    for key in ('created_at', 'finished_at', 'retry_at'):
+        if key in result:
+            result[key] = datetime.fromtimestamp(result[key], timezone.utc).isoformat()
+    if job['metadata'] is not None:
+        metadata = json.loads(job['metadata'])
+        result.update((key, metadata[key]) for key in ('title', 'artists', 'album'))
+    return result
 
 
 class Jobs:
@@ -40,6 +61,17 @@ class Jobs:
                 CREATE INDEX IF NOT EXISTS jobs_status_seq ON jobs(status, seq);
                 CREATE INDEX IF NOT EXISTS jobs_finished ON jobs(finished_at);
             ''')
+            db.execute('BEGIN IMMEDIATE')
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}
+            for name, definition in (
+                ('stage', "TEXT DEFAULT 'pending_verification'"),
+                ('metadata', 'TEXT'),
+                ('retry_count', 'INTEGER NOT NULL DEFAULT 0'),
+                ('retry_at', 'INTEGER'),
+                ('error_code', 'TEXT'),
+            ):
+                if name not in columns:
+                    db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {definition}')
 
     @contextmanager
     def connect(self):
@@ -70,36 +102,73 @@ class Jobs:
 
     def get(self, job_id: str) -> dict | None:
         with self.connect() as db:
-            job = db.execute('SELECT id, video_id, status, created_at, finished_at, path, error '
-                             'FROM jobs WHERE id = ?', (job_id,)).fetchone()
-        if job is None:
-            return None
-        result = {key: job[key] for key in job.keys() if job[key] is not None}
-        for key in ('created_at', 'finished_at'):
-            if key in result:
-                result[key] = datetime.fromtimestamp(result[key], timezone.utc).isoformat()
-        return result
+            job = db.execute(f'SELECT {PUBLIC_FIELDS} FROM jobs WHERE id = ?', (job_id,)).fetchone()
+        return _public(job) if job is not None else None
+
+    def overview(self) -> dict:
+        with self.connect() as db:
+            db.execute('BEGIN')  # Use one snapshot for both lists.
+            active = db.execute(f'''SELECT {PUBLIC_FIELDS} FROM jobs
+                WHERE status IN ('queued', 'running')
+                ORDER BY CASE WHEN status = 'running' THEN 0 WHEN stage = 'ready' THEN 1 ELSE 2 END, seq
+            ''').fetchall()
+            failures = db.execute(f'''SELECT {PUBLIC_FIELDS} FROM jobs
+                WHERE status = 'failed' AND finished_at >= ?
+                ORDER BY finished_at DESC, seq DESC LIMIT ?
+            ''', (int(time.time()) - RECENT_FAILURE_SECONDS, RECENT_FAILURE_LIMIT)).fetchall()
+        return {'active': [_public(job) for job in active], 'recent_failures': [_public(job) for job in failures]}
 
     def recover(self) -> None:
         with self.connect() as db:
-            db.execute("UPDATE jobs SET status = 'queued' WHERE status = 'running'")
+            db.execute('''UPDATE jobs SET status = 'queued',
+                stage = CASE WHEN metadata IS NULL THEN 'pending_verification' ELSE 'ready' END
+                WHERE status = 'running' OR stage = 'verifying'
+            ''')
 
     def prune(self) -> None:
         with self.connect() as db:
             db.execute('DELETE FROM jobs WHERE finished_at <= ?', (int(time.time()) - RETENTION_SECONDS,))
 
-    def claim(self) -> tuple[str, str] | None:
+    def claim_verification(self) -> tuple[str, str, int] | None:
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            job = db.execute("SELECT id, video_id FROM jobs WHERE status = 'queued' ORDER BY seq LIMIT 1").fetchone()
+            job = db.execute('''SELECT id, video_id, retry_count FROM jobs WHERE status = 'queued'
+                AND (stage = 'pending_verification' OR (stage = 'waiting_to_retry' AND retry_at <= ?))
+                ORDER BY seq LIMIT 1
+            ''', (int(time.time()),)).fetchone()
             if job is None:
                 return None
-            db.execute("UPDATE jobs SET status = 'running' WHERE id = ?", (job['id'],))
-            return job['id'], job['video_id']
+            db.execute("UPDATE jobs SET stage = 'verifying', retry_at = NULL WHERE id = ?", (job['id'],))
+            return job['id'], job['video_id'], job['retry_count']
 
-    def finish(self, job_id: str, *, path: str | None = None, error: str | None = None) -> None:
+    def mark_verified(self, job_id: str, metadata: Metadata) -> None:
+        with self.connect() as db:
+            db.execute("UPDATE jobs SET stage = 'ready', metadata = ? WHERE id = ?",
+                       (json.dumps(asdict(metadata)), job_id))
+
+    def retry_verification(self, job_id: str, retry_count: int) -> None:
+        with self.connect() as db:
+            db.execute('''UPDATE jobs SET stage = 'waiting_to_retry', retry_count = ?, retry_at = ? WHERE id = ?''',
+                       (retry_count + 1, int(time.time()) + RETRY_DELAYS[retry_count], job_id))
+
+    def claim_download(self) -> tuple[str, Metadata] | None:
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            job = db.execute("SELECT id, metadata FROM jobs WHERE status = 'queued' AND stage = 'ready' "
+                             "ORDER BY seq LIMIT 1").fetchone()
+            if job is None:
+                return None
+            values = json.loads(job['metadata'])
+            for key in ('artists', 'album_artists', 'artwork_urls'):
+                values[key] = tuple(values[key])
+            db.execute("UPDATE jobs SET status = 'running', stage = 'downloading' WHERE id = ?", (job['id'],))
+            return job['id'], Metadata(**values)
+
+    def finish(self, job_id: str, *, path: str | None = None, error: str | None = None,
+               error_code: str | None = None) -> None:
         if (path is None) == (error is None):
             raise ValueError('expected exactly one of path or error')
         with self.connect() as db:
-            db.execute('UPDATE jobs SET status = ?, path = ?, error = ?, finished_at = ? WHERE id = ?',
-                       ('failed' if error else 'succeeded', path, error, int(time.time()), job_id))
+            db.execute('''UPDATE jobs SET status = ?, stage = NULL, path = ?, error = ?, error_code = ?,
+                finished_at = ? WHERE id = ?
+            ''', ('failed' if error is not None else 'succeeded', path, error, error_code, int(time.time()), job_id))

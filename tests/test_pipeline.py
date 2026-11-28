@@ -15,7 +15,7 @@ from yt_music_dl.cli import main
 from yt_music_dl.errors import DownloadError
 from yt_music_dl.library import destination, publish
 from yt_music_dl.media import _source_format, download
-from yt_music_dl.metadata import Metadata, lookup
+from yt_music_dl.metadata import Metadata, MetadataRejected, MetadataUnavailable, lookup
 
 
 VIDEO = 'abcdefghijk'
@@ -71,8 +71,19 @@ class MetadataTests(unittest.TestCase):
                     client.get_watch_playlist.return_value['tracks'].pop()
                 else:
                     client.get_album.return_value['tracks'][0]['videoId'] = OTHER
-                with self.assertRaises(DownloadError):
+                with self.assertRaises(MetadataRejected):
                     lookup(VIDEO, 'en')
+
+    @patch('yt_music_dl.metadata.YTMusic')
+    def test_treats_upstream_errors_and_incomplete_responses_as_unavailable(self, service):
+        client = service.return_value = music_fixture()
+        client.get_song.side_effect = requests.Timeout('timed out')
+        with self.assertRaises(MetadataUnavailable):
+            lookup(VIDEO, 'en')
+        client.get_song.side_effect = None
+        client.get_album.return_value = {'title': 'Album'}
+        with self.assertRaises(MetadataUnavailable):
+            lookup(VIDEO, 'en')
 
     @patch('yt_music_dl.metadata.YTMusic')
     def test_missing_optional_fields_uses_channel_but_not_guessed_numbers(self, service):
@@ -195,7 +206,9 @@ class CliTests(unittest.TestCase):
             self.assertFalse(ID3(path).getall('APIC'))
             current = path.read_bytes()
             client.get_album.return_value['tracks'] = []
+            download_mock.reset_mock()
             code, out, err = run_cli(args + ['--allow-overwrite'])
+            download_mock.assert_not_called()
             self.assertEqual((code, out), (1, ''))
             self.assertIn('could not verify the album', err)
             self.assertEqual(path.read_bytes(), current)
