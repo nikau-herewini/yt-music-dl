@@ -11,10 +11,11 @@ from .metadata import lookup
 from .tags import write_tags
 
 
-def save_track(video_id: str, *, language: str, output_dir: Path, overwrite: bool, report, warn) -> Path:
+def save_track(video_id: str, *, language: str, output_dir: Path, overwrite: bool, report, warn,
+               scratch_dir: Path | None = None) -> Path:
     if not shutil.which('ffmpeg'):
         raise DownloadError('FFmpeg is not on PATH. Install a build with libmp3lame.')
-    with TemporaryDirectory(prefix='yt-music-dl-') as temp:
+    with TemporaryDirectory(prefix='yt-music-dl-', dir=scratch_dir) as temp:
         work = Path(temp)
         report(f'Downloading {video_id}...')
         source = download(video_id, work, warn)

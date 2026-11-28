@@ -2,17 +2,17 @@
 
 import argparse
 from pathlib import Path
-import re
 import sys
 
 from ytmusicapi.constants import SUPPORTED_LANGUAGES
 
 from .errors import DownloadError
 from .pipeline import save_track
+from .validation import valid_video_id
 
 
 def _video_id(value):
-    if not re.fullmatch(r'[A-Za-z0-9_-]{11}', value):
+    if not valid_video_id(value):
         raise argparse.ArgumentTypeError('expected an 11-character YouTube video ID, not a URL')
     return value
 

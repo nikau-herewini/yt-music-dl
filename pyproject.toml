@@ -15,5 +15,9 @@ dependencies = [
     "requests>=2.32,<3",
 ]
 
+[project.optional-dependencies]
+server = ["Flask>=3.1,<4", "waitress>=3.0.2,<4"]
+
 [project.scripts]
 yt-music-dl = "yt_music_dl.cli:main"
+yt-music-dl-server = "yt_music_dl.server:main"
