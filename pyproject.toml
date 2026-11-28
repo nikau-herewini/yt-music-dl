@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yt-music-dl"
+version = "0.1.0"
+description = "Download a YouTube video as a tagged MP3 for Jellyfin"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "yt-dlp[default]>=2025.11.12",
+    "ytmusicapi>=1.12.4,<2",
+    "mutagen>=1.47,<2",
+    "requests>=2.32,<3",
+]
+
+[project.scripts]
+yt-music-dl = "yt_music_dl.cli:main"
