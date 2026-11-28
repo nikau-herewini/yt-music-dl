@@ -27,7 +27,7 @@ yt-music-dl VIDEO_ID --output-dir /path/to/Music --language en
 Music/Album Artist/Album Title [album ID]/Track Title [video ID].mp3
 ```
 
-The CLI downloads a source stream with yt-dlp and converts it to MP3 at LAME VBR quality 2. It only saves the result if YouTube Music confirms the exact ID and its album. Another upload of the same song is not a match. Public videos without a verified album, and those that need an account, are not supported.
+The CLI downloads a source stream with yt-dlp and converts it to MP3 at LAME VBR quality 2. Before downloading, it checks that YouTube Music confirms the exact ID and its album. Another upload of the same song is not a match. Public videos without a verified album, and those that need an account, are not supported.
 
 Mutagen writes ID3v2.4 tags; available release year and track/disc numbers are included. JPEG or PNG cover art is embedded when available. All discs share one album folder. If the album artist is missing, the folder is named `Unknown Album Artist` and the tag is omitted.
 
@@ -80,12 +80,23 @@ curl -fsS http://downloader:8080/v1/downloads \
   --data '{"video_id":"abcdefghijk"}'
 ```
 
-The response is `202 Accepted` with `id` and `status_url`. Poll that URL with `GET` for `queued`, `running`, `succeeded`, or `failed`. A successful job reports `path` relative to `/music`. A failed job reports `error`; see the container logs for details.
+The response is `202 Accepted` with `id` and `status_url`. Poll that URL with `GET` for `queued`, `running`, `succeeded`, or `failed`. A successful job reports `path` relative to `/music`. A failed job reports `error` and, for new failures, an `error_code`: `metadata_rejected`, `metadata_unavailable`, or `download_failed`. See the container logs for details.
+
+### Inspect the queue
+
+```sh
+curl -fsS http://downloader:8080/v1/downloads
+```
+
+The response contains `active` and `recent_failures` arrays. `active` lists the current download first, then ready jobs in submission order, then jobs awaiting or undergoing verification. `recent_failures` lists up to 20 failures from the last 24 hours, newest first. Older jobs can still be checked by ID until they expire.
+
+Active jobs also report `stage` on both endpoints: `pending_verification`, `verifying`, `waiting_to_retry`, `ready`, or `downloading`. `waiting_to_retry` includes `retry_at`. Once verified, jobs include `title`, `artists`, and `album`. Verified metadata confirms the exact track and album, not that the audio can be downloaded.
 
 - Only `video_id` is accepted in the request body. Configure the locale server-side with `YT_MUSIC_DL_LANGUAGE` (default `en`).
 - A repeated key and video ID return the existing job. Using the same key for a different video returns `409`. To submit an intentional new download, use a new key or omit it.
-- The queue accepts up to 100 pending jobs, including the running job. At capacity it returns `429` with `Retry-After`.
-- Queued jobs survive restarts. An interrupted job starts again from scratch; a restart after file replacement but before the success record is written can repeat the replacement. Finished records and their keys are kept for about 30 days. Expiration never deletes MP3s.
+- The queue accepts up to 100 unfinished jobs across both workers. At capacity it returns `429` with `Retry-After`.
+- One worker verifies metadata while another downloads. Unsupported tracks fail before download. An unavailable metadata lookup retries after 15 seconds, then after 60 seconds. Ready jobs can pass jobs awaiting retries.
+- Queued jobs and verified metadata survive restarts. Interrupted verification runs again; an interrupted download starts again using the stored metadata. A restart after file replacement but before the success record is written can repeat the replacement. Finished records and their keys are kept for about 30 days. Expiration never deletes MP3s.
 
 ## Test
 

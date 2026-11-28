@@ -1,4 +1,4 @@
-"""Private HTTP API and a single persistent download worker."""
+"""Private HTTP API with persistent verification and download workers."""
 
 import logging
 import os
@@ -14,8 +14,9 @@ from waitress import serve
 from ytmusicapi.constants import SUPPORTED_LANGUAGES
 
 from .errors import DownloadError
-from .jobs import Jobs, KeyConflict, QueueFull
-from .pipeline import save_track
+from .jobs import Jobs, KeyConflict, QueueFull, RETRY_DELAYS
+from .metadata import MetadataRejected, MetadataUnavailable, lookup
+from .pipeline import save_verified_track
 from .validation import valid_video_id
 
 
@@ -53,6 +54,10 @@ def create_app(jobs: Jobs) -> Flask:
         url = f'/v1/downloads/{job_id}'
         return jsonify(id=job_id, status_url=url), 202, {'Location': url}
 
+    @app.get('/v1/downloads')
+    def overview():
+        return jsonify(jobs.overview()), 200, {'Cache-Control': 'no-store'}
+
     @app.get('/v1/downloads/<job_id>')
     def status(job_id):
         result = jobs.get(job_id)
@@ -63,11 +68,32 @@ def create_app(jobs: Jobs) -> Flask:
     return app
 
 
-def run_next(jobs: Jobs, library: Path, scratch: Path, language: str) -> bool:
-    claim = jobs.claim()
+def verify_next(jobs: Jobs, language: str) -> bool:
+    claim = jobs.claim_verification()
     if claim is None:
         return False
-    job_id, video_id = claim
+    job_id, video_id, retry_count = claim
+    try:
+        metadata = lookup(video_id, language)
+    except MetadataRejected as exc:
+        LOG.info('%s: %s', job_id, exc)
+        jobs.finish(job_id, error=str(exc), error_code='metadata_rejected')
+    except MetadataUnavailable as exc:
+        LOG.warning('%s: %s', job_id, exc)
+        if retry_count < len(RETRY_DELAYS):
+            jobs.retry_verification(job_id, retry_count)
+        else:
+            jobs.finish(job_id, error='YouTube Music lookup failed after retries.', error_code='metadata_unavailable')
+    else:
+        jobs.mark_verified(job_id, metadata)
+    return True
+
+
+def run_next(jobs: Jobs, library: Path, scratch: Path) -> bool:
+    claim = jobs.claim_download()
+    if claim is None:
+        return False
+    job_id, metadata = claim
     progress = 'Starting download.'
 
     def report(message):
@@ -76,28 +102,28 @@ def run_next(jobs: Jobs, library: Path, scratch: Path, language: str) -> bool:
         LOG.info('%s: %s', job_id, message)
 
     try:
-        path = save_track(video_id, language=language, output_dir=library, overwrite=True,
-                          scratch_dir=scratch, report=report, warn=lambda message: LOG.warning('%s: %s', job_id, message))
+        path = save_verified_track(metadata, output_dir=library, overwrite=True, scratch_dir=scratch,
+                                   report=report, warn=lambda message: LOG.warning('%s: %s', job_id, message))
         result = path.relative_to(library).as_posix()
     except (DownloadError, OSError) as exc:
         LOG.error('%s: %s', job_id, exc)
-        jobs.finish(job_id, error=f'Download failed. Last step: {progress}')
+        jobs.finish(job_id, error=f'Download failed. Last step: {progress}', error_code='download_failed')
     except Exception:
         LOG.exception('%s: unexpected download failure', job_id)
-        jobs.finish(job_id, error='Unexpected download failure. See server logs.')
+        jobs.finish(job_id, error='Unexpected download failure. See server logs.', error_code='download_failed')
     else:
         jobs.finish(job_id, path=result)
     return True
 
 
-def run_worker(jobs: Jobs, language: str) -> None:
+def run_worker(step, *, prune=None) -> None:
     try:
         next_prune = time.monotonic() + 3600
         while True:
-            if time.monotonic() >= next_prune:
-                jobs.prune()
+            if prune is not None and time.monotonic() >= next_prune:
+                prune()
                 next_prune = time.monotonic() + 3600
-            if not run_next(jobs, LIBRARY, SCRATCH, language):
+            if not step():
                 time.sleep(1)
     except Exception:
         LOG.exception('Job queue unavailable; stopping service.')
@@ -134,7 +160,10 @@ def main() -> int:
             jobs = Jobs(STATE / 'jobs.sqlite3')
             jobs.recover()
             jobs.prune()
-            Thread(target=run_worker, args=(jobs, language), daemon=True, name='downloads').start()
+            Thread(target=run_worker, args=(lambda: verify_next(jobs, language),),
+                   daemon=True, name='metadata').start()
+            Thread(target=run_worker, args=(lambda: run_next(jobs, LIBRARY, SCRATCH),),
+                   kwargs={'prune': jobs.prune}, daemon=True, name='downloads').start()
             serve(create_app(jobs), host='0.0.0.0', port=8080, max_request_body_size=BODY_LIMIT,
                   max_request_header_size=8192, clear_untrusted_proxy_headers=True)
     except OSError as exc:

@@ -57,6 +57,8 @@ jobs:
                   assert error.code == 400
                   assert 'video_id' in json.load(error)['error']
                   assert os.path.isfile('/var/lib/yt-music-dl/jobs.sqlite3')
+                  with urlopen(request.full_url, timeout=2) as response:
+                      assert json.load(response) == {'active': [], 'recent_failures': []}
                   break
               except URLError:
                   if attempt == 19:

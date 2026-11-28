@@ -7,6 +7,14 @@ from ytmusicapi import YTMusic
 from .errors import DownloadError
 
 
+class MetadataRejected(DownloadError):
+    """YouTube Music returned a track that does not meet our requirements."""
+
+
+class MetadataUnavailable(DownloadError):
+    """The lookup did not produce a usable upstream response."""
+
+
 @dataclass(frozen=True)
 class Metadata:
     video_id: str
@@ -61,35 +69,45 @@ def _artwork(*groups):
 def lookup(video_id: str, language: str) -> Metadata:
     try:
         return _lookup(YTMusic(language=language), video_id)
-    except DownloadError:
+    except (MetadataRejected, MetadataUnavailable):
         raise
     except Exception as exc:
         # ytmusicapi can also raise parser errors when YouTube changes its responses.
-        raise DownloadError(f"YouTube Music lookup failed: {exc}") from exc
+        raise MetadataUnavailable(f"YouTube Music lookup failed: {exc}") from exc
 
 
 def _lookup(client, video_id):
-    details = client.get_song(video_id).get("videoDetails") or {}
-    if details.get("videoId") != video_id:
-        raise DownloadError(f"YouTube Music did not return a record for {video_id}.")
+    song = client.get_song(video_id)
+    details = song.get("videoDetails") or {}
+    returned_id = details.get("videoId")
+    if returned_id != video_id:
+        playability = (song.get("playabilityStatus") or {}).get("status")
+        if not returned_id and playability not in ("ERROR", "UNPLAYABLE", "LOGIN_REQUIRED"):
+            raise MetadataUnavailable(f"YouTube Music returned incomplete song data for {video_id}.")
+        raise MetadataRejected(f"YouTube Music did not return a record for {video_id}.")
 
     watch = client.get_watch_playlist(videoId=video_id, limit=1)
+    if not isinstance(watch.get("tracks"), list):
+        raise MetadataUnavailable(f"YouTube Music returned incomplete track data for {video_id}.")
     watch_track = _exact_track(watch.get("tracks"), video_id) or {}
     album_id = _text((watch_track.get("album") or {}).get("id"))
     if not album_id.startswith("MPRE"):
-        raise DownloadError(f"YouTube Music has no album for the exact video ID {video_id}.")
+        raise MetadataRejected(f"YouTube Music has no album for the exact video ID {video_id}.")
 
     album = client.get_album(album_id)
     album_title = _text(album.get("title"))
-    track = _exact_track(album.get("tracks"), video_id)
-    if track is None or not album_title:
-        raise DownloadError(f"YouTube Music could not verify the album for {video_id}.")
+    album_tracks = album.get("tracks")
+    if not album_title or not isinstance(album_tracks, list):
+        raise MetadataUnavailable(f"YouTube Music returned incomplete album data for {video_id}.")
+    track = _exact_track(album_tracks, video_id)
+    if track is None:
+        raise MetadataRejected(f"YouTube Music could not verify the album for {video_id}.")
 
     title = _text(track.get("title")) or _text(watch_track.get("title")) or _text(details.get("title"))
     channel = _text(details.get("author"))
     artists = _names(watch_track.get("artists")) or _names(track.get("artists")) or ((channel,) if channel else ())
     if not title or not artists:
-        raise DownloadError(f"YouTube Music has no title or artist for {video_id}.")
+        raise MetadataRejected(f"YouTube Music has no title or artist for {video_id}.")
 
     year = _number(album.get("year"))
     disc = _position(track.get("discNumber"), album.get("discCount"))
