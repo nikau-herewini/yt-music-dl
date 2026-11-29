@@ -59,6 +59,15 @@ jobs:
                   assert os.path.isfile('/var/lib/yt-music-dl/jobs.sqlite3')
                   with urlopen(request.full_url, timeout=2) as response:
                       assert json.load(response) == {'active': [], 'recent_failures': []}
+                  album = Request('http://127.0.0.1:8080/v1/albums', data=b'{}',
+                                  headers={'Content-Type': 'application/json'})
+                  try:
+                      urlopen(album, timeout=2)
+                  except HTTPError as invalid_album:
+                      assert invalid_album.code == 400
+                      assert json.load(invalid_album)['error']
+                  else:
+                      raise AssertionError('Empty album submission was accepted')
                   break
               except URLError:
                   if attempt == 19:

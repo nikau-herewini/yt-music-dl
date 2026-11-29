@@ -27,6 +27,7 @@ class Metadata:
     track: str | None = None
     disc: str | None = None
     artwork_urls: tuple[str, ...] = ()
+    available: bool = True
 
 
 def _text(value):

@@ -13,6 +13,8 @@ from flask import Flask, jsonify, request
 from waitress import serve
 from ytmusicapi.constants import SUPPORTED_LANGUAGES
 
+from .albums import resolve_album, validate_album_url
+from .album_pipeline import save_album_track
 from .errors import DownloadError
 from .jobs import Jobs, KeyConflict, QueueFull, RETRY_DELAYS
 from .metadata import MetadataRejected, MetadataUnavailable, lookup
@@ -65,13 +67,69 @@ def create_app(jobs: Jobs) -> Flask:
             return jsonify(error='Job not found.'), 404
         return jsonify(result), 200, {'Cache-Control': 'no-store'}
 
+    def accepted_album(job_id):
+        url = f'/v1/albums/{job_id}'
+        return jsonify(id=job_id, status_url=url), 202, {'Location': url}
+
+    @app.post('/v1/albums')
+    def submit_album():
+        if not request.is_json:
+            return jsonify(error='Send a JSON request body.'), 415
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or body.keys() != {'album_url'}:
+            return jsonify(error='Send only album_url.'), 400
+        try:
+            canonical = validate_album_url(body['album_url'])
+        except ValueError:
+            return jsonify(error='Expected a YouTube Music release URL.'), 400
+        key = request.headers.get('Idempotency-Key')
+        if key is not None and not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', key):
+            return jsonify(error='Invalid Idempotency-Key.'), 400
+        try:
+            job_id = jobs.albums.submit(canonical, key)
+        except KeyConflict:
+            return jsonify(error='Idempotency-Key is already used for another album.'), 409
+        except QueueFull:
+            return jsonify(error='Album queue is full.'), 429, {'Retry-After': '60'}
+        return accepted_album(job_id)
+
+    @app.get('/v1/albums/<job_id>')
+    def album_status(job_id):
+        result = jobs.albums.get(job_id)
+        if result is None:
+            return jsonify(error='Album job not found.'), 404
+        return jsonify(result), 200, {'Cache-Control': 'no-store'}
+
+    @app.post('/v1/albums/<job_id>/retry')
+    def retry_album(job_id):
+        try:
+            retried = jobs.albums.retry(job_id)
+        except QueueFull:
+            return jsonify(error='Album queue is full.'), 429, {'Retry-After': '60'}
+        if retried is None:
+            return jsonify(error='Album job not found.'), 404
+        if not retried:
+            return jsonify(error='The album has no completed failure to retry.'), 409
+        return accepted_album(job_id)
+
     return app
 
 
 def verify_next(jobs: Jobs, language: str) -> bool:
     claim = jobs.claim_verification()
     if claim is None:
-        return False
+        claim = jobs.albums.claim_resolution()
+        if claim is None:
+            return False
+        job_id, url = claim
+        try:
+            tracks = resolve_album(url, language)
+        except (MetadataRejected, MetadataUnavailable):
+            LOG.exception('%s: album verification failed', job_id)
+            jobs.albums.rejected(job_id, 'YouTube Music could not verify this release.')
+        else:
+            jobs.albums.resolved(job_id, tracks)
+        return True
     job_id, video_id, retry_count = claim
     try:
         metadata = lookup(video_id, language)
@@ -92,7 +150,23 @@ def verify_next(jobs: Jobs, language: str) -> bool:
 def run_next(jobs: Jobs, library: Path, scratch: Path) -> bool:
     claim = jobs.claim_download()
     if claim is None:
-        return False
+        item = jobs.albums.claim_track()
+        if item is None:
+            return False
+        job_id, position, metadata = item
+        if not metadata.video_id or not metadata.available:
+            jobs.albums.finish(job_id, position, error='Release lists an unavailable or invalid track.')
+            return True
+        try:
+            path, skipped = save_album_track(metadata, output_dir=library, scratch_dir=scratch,
+                                             report=LOG.info, warn=LOG.warning)
+            result = path.relative_to(library).as_posix()
+        except Exception:
+            LOG.exception('%s track %s: download failed', job_id, position)
+            jobs.albums.finish(job_id, position, error='Download failed. See server logs.')
+        else:
+            jobs.albums.finish(job_id, position, path=result, skipped=skipped)
+        return True
     job_id, metadata = claim
     progress = 'Starting download.'
 

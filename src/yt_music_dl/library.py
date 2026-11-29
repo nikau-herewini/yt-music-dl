@@ -7,7 +7,7 @@ import shutil
 import tempfile
 import unicodedata
 
-from .errors import DownloadError
+from .errors import DestinationExists
 from .metadata import Metadata
 
 
@@ -38,4 +38,4 @@ def publish(source: Path, target: Path, *, overwrite: bool) -> None:
             else:
                 os.link(staging, target)
     except FileExistsError as exc:
-        raise DownloadError(f'File already exists: {target}. Use --allow-overwrite to replace it.') from exc
+        raise DestinationExists(f'File already exists: {target}. Use --allow-overwrite to replace it.') from exc
