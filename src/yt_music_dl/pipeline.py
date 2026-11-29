@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
-from .errors import DownloadError
+from .errors import DestinationExists, DownloadError
 from .library import destination, publish
 from .media import convert, download
 from .metadata import Metadata, lookup
@@ -24,7 +24,7 @@ def save_verified_track(metadata: Metadata, *, output_dir: Path, overwrite: bool
         raise DownloadError('FFmpeg is not on PATH. Install a build with libmp3lame.')
     target = destination(output_dir, metadata)
     if not overwrite and (target.exists() or target.is_symlink()):
-        raise DownloadError(f'File already exists: {target}. Use --allow-overwrite to replace it.')
+        raise DestinationExists(f'File already exists: {target}. Use --allow-overwrite to replace it.')
     with TemporaryDirectory(prefix='yt-music-dl-', dir=scratch_dir) as temp:
         work = Path(temp)
         report(f'Downloading {metadata.video_id}...')

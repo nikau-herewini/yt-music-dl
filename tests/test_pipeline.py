@@ -152,6 +152,41 @@ class LibraryTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    @patch('yt_music_dl.metadata.YTMusic', side_effect=AssertionError('standalone lookup'))
+    @patch('yt_music_dl.albums.YTMusic')
+    @patch('yt_music_dl.pipeline.download')
+    def test_new_boy_from_release_listing(self, download_audio, album_api, standalone):
+        playlist = 'OLAK5uy_l-SgYvtF-q0473CYNwrZcfyycBYKmCI8Q'
+        release = 'MPREb_NfJJ2Y0w619'
+        video = '6e5Ni9_LhU8'
+        client = album_api.return_value
+        client.get_watch_playlist.side_effect = AssertionError('unexpected watch lookup')
+        client.get_album_browse_id.return_value = release
+        client.get_album.return_value = {
+            'audioPlaylistId': playlist, 'title': '我去2000年（NEW XRCD）',
+            'artists': [{'name': '朴樹'}], 'tracks': [{'videoId': video, 'title': 'New Boy'}],
+        }
+
+        def generate(listed_id, workspace, warn):
+            self.assertEqual(listed_id, video)
+            source = workspace / 'tone.wav'
+            subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=0.1', str(source)], check=True)
+            return source
+
+        download_audio.side_effect = generate
+        with tempfile.TemporaryDirectory() as root:
+            args = ['--album', f'https://music.youtube.com/playlist?list={playlist}', '--output-dir', root]
+            code, stdout, stderr = run_cli(args)
+            self.assertEqual(code, 0, stderr)
+            path = Path(stdout.strip())
+            tags = ID3(path)
+            self.assertEqual(str(tags['TALB']), '我去2000年（NEW XRCD）')
+            self.assertEqual(str(tags['TRCK']), '1')
+            before = path.read_bytes()
+            self.assertEqual(run_cli(args)[0], 0)
+            self.assertEqual(path.read_bytes(), before)
+        download_audio.assert_called_once()
+
     def test_rejects_url_and_unsupported_locale(self):
         for args in (['https://youtu.be/abcdefghijk'], [VIDEO, '--language', 'not-a-language']):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:

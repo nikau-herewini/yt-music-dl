@@ -9,6 +9,7 @@ import sqlite3
 import time
 from uuid import uuid4
 
+from .album_jobs import AlbumJobs
 from .metadata import Metadata
 
 
@@ -26,6 +27,13 @@ class QueueFull(Exception):
 
 class KeyConflict(Exception):
     pass
+
+
+def check_capacity(db):
+    pending = db.execute('''SELECT (SELECT count(*) FROM jobs WHERE status IN ('queued','running'))
+                            + (SELECT count(*) FROM albums WHERE finished_at IS NULL)''').fetchone()[0]
+    if pending >= MAX_PENDING:
+        raise QueueFull
 
 
 def _public(job: sqlite3.Row) -> dict:
@@ -73,10 +81,13 @@ class Jobs:
                 if name not in columns:
                     db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {definition}')
 
+        self.albums = AlbumJobs(self.connect)
+
     @contextmanager
     def connect(self):
         db = sqlite3.connect(self.path, timeout=5)
         db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys=ON')
         try:
             with db:
                 yield db
@@ -92,9 +103,7 @@ class Jobs:
                     if job['video_id'] != video_id:
                         raise KeyConflict
                     return job['id']
-            pending = db.execute("SELECT count(*) FROM jobs WHERE status IN ('queued', 'running')").fetchone()[0]
-            if pending >= MAX_PENDING:
-                raise QueueFull
+            check_capacity(db)
             job_id = uuid4().hex
             db.execute('INSERT INTO jobs (id, video_id, request_key, created_at) VALUES (?, ?, ?, ?)',
                        (job_id, video_id, key, int(time.time())))
@@ -120,6 +129,8 @@ class Jobs:
 
     def recover(self) -> None:
         with self.connect() as db:
+            db.execute("UPDATE albums SET status='queued' WHERE status='resolving'")
+            db.execute("UPDATE album_tracks SET status='queued' WHERE status='running'")
             db.execute('''UPDATE jobs SET status = 'queued',
                 stage = CASE WHEN metadata IS NULL THEN 'pending_verification' ELSE 'ready' END
                 WHERE status = 'running' OR stage = 'verifying'
@@ -127,6 +138,7 @@ class Jobs:
 
     def prune(self) -> None:
         with self.connect() as db:
+            db.execute('DELETE FROM albums WHERE finished_at <= ?', (int(time.time()) - RETENTION_SECONDS,))
             db.execute('DELETE FROM jobs WHERE finished_at <= ?', (int(time.time()) - RETENTION_SECONDS,))
 
     def claim_verification(self) -> tuple[str, str, int] | None:

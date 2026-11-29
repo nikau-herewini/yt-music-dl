@@ -33,6 +33,16 @@ Mutagen writes ID3v2.4 tags; available release year and track/disc numbers are i
 
 Use `--allow-overwrite` to replace an existing MP3 only after the new file is complete. Without this flag, the destination filesystem must support hard links for atomic no-overwrite publication. Keep temporary space available for the source and converted audio.
 
+## Whole albums
+
+Pass a YouTube Music album link instead of a video ID to download a whole release:
+
+```sh
+yt-music-dl --album 'https://music.youtube.com/playlist?list=OLAK5uy_l-SgYvtF-q0473CYNwrZcfyycBYKmCI8Q' --output-dir /path/to/Music
+```
+
+Use a YouTube Music album browse URL or an album playlist URL. Ordinary playlists are not albums. Album mode reads the release listing and uses its track IDs, order, and album metadata. It does not ask each video's watch page to identify its album. If the release lists a music video, the downloader uses that exact video; it does not search for a studio recording. Existing tracks for the same release are skipped by default, and a failed track does not stop subsequent tracks.
+
 ## Docker service
 
 The `linux/amd64` image is `ghcr.io/nikau-herewini/yt-music-dl:latest`. Successful default-branch builds also publish a `sha-<full commit SHA>` tag. The image starts the REST service by default. To run the CLI instead, pass `yt-music-dl` and its arguments as the container command.
@@ -67,7 +77,7 @@ networks:
 | `/var/lib/yt-music-dl` | Persistent state volume. `jobs.sqlite3`, SQLite sidecars, and `worker.lock` live here. Do not share it between replicas. Stop the service before taking a filesystem backup of the whole volume. |
 | `/tmp/yt-music-dl` | Disposable, disk-backed work area. No backup required. The service removes stale download directories here at startup. Allow space for both source and converted audio. |
 
-Server mode always atomically replaces an existing MP3 **at the computed path** after the new file is ready. A failure before replacement leaves the existing file intact. Changes to metadata can cause a new path; the service does not remove the old one. The final copy is staged in the destination album directory, so the library also needs room for that copy. After an unclean stop, hidden `.yt-music-dl-*` staging directories in albums may be removed while the service is stopped. Jellyfin indexes files through its own library scans.
+For single-video jobs, server mode always atomically replaces an existing MP3 **at the computed path** after the new file is ready. A failure before replacement leaves the existing file intact. Changes to metadata can cause a new path; the service does not remove the old one. The final copy is staged in the destination album directory, so the library also needs room for that copy. After an unclean stop, hidden `.yt-music-dl-*` staging directories in albums may be removed while the service is stopped. Jellyfin indexes files through its own library scans.
 
 ### Schedule a download
 
@@ -81,6 +91,17 @@ curl -fsS http://downloader:8080/v1/downloads \
 ```
 
 The response is `202 Accepted` with `id` and `status_url`. Poll that URL with `GET` for `queued`, `running`, `succeeded`, or `failed`. A successful job reports `path` relative to `/music`. A failed job reports `error` and, for new failures, an `error_code`: `metadata_rejected`, `metadata_unavailable`, or `download_failed`. See the container logs for details.
+
+### Schedule a whole album
+
+```sh
+curl -fsS http://downloader:8080/v1/albums \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: release-task-2026-12-01T0800' \
+  --data '{"album_url":"https://music.youtube.com/playlist?list=OLAK5uy_l-SgYvtF-q0473CYNwrZcfyycBYKmCI8Q"}'
+```
+
+Poll `GET /v1/albums/{id}` for the batch result and per-track progress. Batch status moves from `queued` to `resolving`, then `running`. Terminal statuses are `succeeded` (including already-present tracks), `partial` (some tracks failed), and `failed`. The `counts` object distinguishes `succeeded` from `skipped` tracks. Acceptance is not evidence of a verified album or a saved MP3. After verification the service persists the release snapshot: a restart or track retry does not replace it with a newer listing. Use `POST /v1/albums/{id}/retry` to retry failed tracks without resubmitting successful tracks. Keep the original idempotency key when retrying the initial submission.
 
 ### Inspect the queue
 
